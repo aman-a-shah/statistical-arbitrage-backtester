@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import stats
+
+
+@dataclass(frozen=True)
+class OLSResult:
+    alpha: float
+    beta: float
+    residuals: np.ndarray
+    r_squared: float
+
+
+@dataclass(frozen=True)
+class ADFResult:
+    statistic: float
+    pvalue: float
+    lag_count: int
+
+
+def ols_hedge(y: np.ndarray, x: np.ndarray) -> OLSResult:
+    y = np.asarray(y, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64)
+    if y.shape != x.shape or y.ndim != 1:
+        raise ValueError("x and y must be one-dimensional arrays with matching shape")
+    design = np.column_stack((np.ones_like(x), x))
+    alpha, beta = np.linalg.lstsq(design, y, rcond=None)[0]
+    residuals = y - (alpha + beta * x)
+    total = np.sum((y - np.mean(y)) ** 2)
+    r_squared = 1.0 - float(np.sum(residuals**2) / total) if total > 0 else 0.0
+    return OLSResult(float(alpha), float(beta), residuals, r_squared)
+
+
+def adf_test(series: np.ndarray, max_lag: int = 1) -> ADFResult:
+    """Augmented Dickey-Fuller test using an explicit OLS regression.
+
+    The p-value uses the regression t distribution as a conservative screening
+    approximation. Production research can swap in MacKinnon response surfaces,
+    but this implementation keeps the dependency stack lean and auditable.
+    """
+
+    values = np.asarray(series, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    if values.size < max(20, max_lag + 5):
+        raise ValueError("series is too short for ADF test")
+
+    dy = np.diff(values)
+    y_lag = values[:-1]
+    rows = dy.size - max_lag
+    if rows <= 3:
+        raise ValueError("max_lag leaves too few observations")
+
+    response = dy[max_lag:]
+    columns = [np.ones(rows), y_lag[max_lag:]]
+    for lag in range(1, max_lag + 1):
+        columns.append(dy[max_lag - lag : dy.size - lag])
+    design = np.column_stack(columns)
+    params, _, _, _ = np.linalg.lstsq(design, response, rcond=None)
+    residuals = response - design @ params
+    dof = max(1, rows - design.shape[1])
+    sigma2 = float((residuals @ residuals) / dof)
+    cov = sigma2 * np.linalg.pinv(design.T @ design)
+    gamma_se = float(np.sqrt(max(cov[1, 1], 1e-18)))
+    statistic = float(params[1] / gamma_se)
+    pvalue = float(stats.t.cdf(statistic, df=dof))
+    return ADFResult(statistic=statistic, pvalue=pvalue, lag_count=max_lag)
+
+
+def benjamini_hochberg(pvalues: np.ndarray, alpha: float = 0.05) -> np.ndarray:
+    pvalues = np.asarray(pvalues, dtype=np.float64)
+    order = np.argsort(pvalues)
+    sorted_p = pvalues[order]
+    n = len(sorted_p)
+    keep_sorted = np.zeros(n, dtype=bool)
+    passing = np.where(sorted_p <= alpha * (np.arange(1, n + 1) / n))[0]
+    if passing.size:
+        keep_sorted[: passing[-1] + 1] = True
+    keep = np.zeros(n, dtype=bool)
+    keep[order] = keep_sorted
+    return keep
+
+
+def bonferroni(pvalues: np.ndarray, alpha: float = 0.05) -> np.ndarray:
+    pvalues = np.asarray(pvalues, dtype=np.float64)
+    if pvalues.size == 0:
+        return np.zeros(0, dtype=bool)
+    return pvalues <= alpha / pvalues.size
