@@ -19,14 +19,22 @@ class MarketData:
     symbols: tuple[str, ...]
     prices: np.ndarray
     volumes: np.ndarray | None = None
+    bids: np.ndarray | None = None
+    asks: np.ndarray | None = None
+    sectors: tuple[str, ...] | None = None
 
     def window(self, start: int, stop: int) -> "MarketData":
         volumes = None if self.volumes is None else self.volumes[start:stop].copy()
+        bids = None if self.bids is None else self.bids[start:stop].copy()
+        asks = None if self.asks is None else self.asks[start:stop].copy()
         return MarketData(
             timestamps=self.timestamps[start:stop].copy(),
             symbols=self.symbols,
             prices=self.prices[start:stop].copy(),
             volumes=volumes,
+            bids=bids,
+            asks=asks,
+            sectors=self.sectors,
         )
 
     @property
@@ -85,6 +93,98 @@ def load_tick_csv(path: str | Path) -> MarketData:
     return MarketData(timestamps=timestamps, symbols=symbols, prices=prices, volumes=volumes)
 
 
+def load_quote_csv(path: str | Path) -> MarketData:
+    """Load aligned quote data from CSV.
+
+    Expected columns: timestamp, symbol, bid, ask. Optional columns: volume,
+    sector. The mid price is used for research while bid/ask arrays are passed
+    to the execution simulator for adverse-side fills.
+    """
+
+    rows: list[tuple[str, str, float, float, float, str]] = []
+    sector_map: dict[str, str] = {}
+    with Path(path).open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"timestamp", "symbol", "bid", "ask"}
+        missing = required.difference(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"missing CSV columns: {sorted(missing)}")
+        for row in reader:
+            symbol = row["symbol"]
+            bid = float(row["bid"])
+            ask = float(row["ask"])
+            if bid <= 0 or ask <= 0 or bid > ask:
+                raise ValueError(f"invalid quote for {symbol}: bid={bid} ask={ask}")
+            sector = row.get("sector") or "UNKNOWN"
+            rows.append((row["timestamp"], symbol, bid, ask, float(row.get("volume") or 0.0), sector))
+            sector_map.setdefault(symbol, sector)
+
+    if not rows:
+        raise ValueError("CSV has no quote rows")
+
+    timestamps = np.array(sorted({r[0] for r in rows}), dtype="datetime64[ns]")
+    symbols = tuple(sorted({r[1] for r in rows}))
+    ts_index = {str(ts): i for i, ts in enumerate(timestamps.astype("datetime64[ns]"))}
+    sym_index = {symbol: i for i, symbol in enumerate(symbols)}
+    bids = np.full((len(timestamps), len(symbols)), np.nan, dtype=np.float64)
+    asks = np.full_like(bids, np.nan)
+    volumes = np.zeros_like(bids)
+    for timestamp, symbol, bid, ask, volume, _sector in rows:
+        i = ts_index[str(np.datetime64(timestamp, "ns"))]
+        j = sym_index[symbol]
+        bids[i, j] = bid
+        asks[i, j] = ask
+        volumes[i, j] += volume
+
+    _forward_fill_inplace(bids)
+    _forward_fill_inplace(asks)
+    if np.isnan(bids).any() or np.isnan(asks).any():
+        raise ValueError("at least one symbol has no initial quote before forward fill")
+    prices = (bids + asks) / 2.0
+    sectors = tuple(sector_map.get(symbol, "UNKNOWN") for symbol in symbols)
+    return MarketData(timestamps=timestamps, symbols=symbols, prices=prices, volumes=volumes, bids=bids, asks=asks, sectors=sectors)
+
+
+def load_polygon_aggregate_csv(path: str | Path) -> MarketData:
+    """Load a Polygon-style aggregate export.
+
+    Accepted columns are timestamp, symbol, close, and optional volume. This is
+    deliberately a file adapter instead of a downloader so research runs remain
+    reproducible and do not depend on live credentials.
+    """
+
+    rows: list[tuple[str, str, float, float]] = []
+    with Path(path).open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"timestamp", "symbol", "close"}
+        missing = required.difference(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"missing CSV columns: {sorted(missing)}")
+        for row in reader:
+            rows.append((row["timestamp"], row["symbol"], float(row["close"]), float(row.get("volume") or 0.0)))
+    return _matrix_from_rows(rows)
+
+
+def _matrix_from_rows(rows: list[tuple[str, str, float, float]]) -> MarketData:
+    if not rows:
+        raise ValueError("CSV has no rows")
+    timestamps = np.array(sorted({r[0] for r in rows}), dtype="datetime64[ns]")
+    symbols = tuple(sorted({r[1] for r in rows}))
+    ts_index = {str(ts): i for i, ts in enumerate(timestamps.astype("datetime64[ns]"))}
+    sym_index = {symbol: i for i, symbol in enumerate(symbols)}
+    prices = np.full((len(timestamps), len(symbols)), np.nan, dtype=np.float64)
+    volumes = np.zeros_like(prices)
+    for timestamp, symbol, price, volume in rows:
+        i = ts_index[str(np.datetime64(timestamp, "ns"))]
+        j = sym_index[symbol]
+        prices[i, j] = price
+        volumes[i, j] += volume
+    _forward_fill_inplace(prices)
+    if np.isnan(prices).any():
+        raise ValueError("at least one symbol has no initial price before forward fill")
+    return MarketData(timestamps=timestamps, symbols=symbols, prices=prices, volumes=volumes)
+
+
 def _forward_fill_inplace(values: np.ndarray) -> None:
     for col in range(values.shape[1]):
         last = np.nan
@@ -136,5 +236,9 @@ def generate_synthetic_market_data(
         symbols.append(f"NOISE{idx}")
 
     matrix = np.column_stack(prices)
+    half_spread = np.maximum(matrix * 0.00008, 0.005)
+    bids = matrix - half_spread
+    asks = matrix + half_spread
     volumes = rng.integers(10_000, 250_000, size=matrix.shape).astype(np.float64)
-    return MarketData(timestamps=timestamps, symbols=tuple(symbols), prices=matrix, volumes=volumes)
+    sectors = tuple("PAIR_SECTOR" if symbol.startswith("PAIR") else "NOISE_SECTOR" for symbol in symbols)
+    return MarketData(timestamps=timestamps, symbols=tuple(symbols), prices=matrix, volumes=volumes, bids=bids, asks=asks, sectors=sectors)

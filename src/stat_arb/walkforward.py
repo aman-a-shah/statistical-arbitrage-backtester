@@ -7,6 +7,7 @@ import numpy as np
 from stat_arb.analytics import PerformanceReport, compute_performance
 from stat_arb.backtester import BacktestResult, BacktestSettings, run_pair_backtest
 from stat_arb.data import MarketData
+from stat_arb.portfolio import PortfolioAllocation, PortfolioConfig, allocate_pairs
 from stat_arb.research import PairModel, ResearchConfig, ResearchResult, discover_pairs
 
 
@@ -18,6 +19,8 @@ class WalkForwardConfig:
     max_pairs_per_window: int = 3
     research: ResearchConfig = ResearchConfig()
     backtest: BacktestSettings = BacktestSettings()
+    portfolio: PortfolioConfig = PortfolioConfig()
+    portfolio_drawdown_stop: float = 0.12
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,7 @@ class WalkForwardSlice:
     test_stop: int
     research: ResearchResult
     selected_pairs: tuple[PairModel, ...]
+    allocation: PortfolioAllocation
     backtests: tuple[BacktestResult, ...]
 
 
@@ -56,20 +60,26 @@ def run_walk_forward(data: MarketData, config: WalkForwardConfig | None = None) 
         test_data = data.window(test_start, test_stop)
         research = discover_pairs(train_data, config.research)
         selected = tuple(p for p in research.pairs if p.accepted)[: config.max_pairs_per_window]
+        allocation = allocate_pairs(train_data, selected, combined_equity[-1], config.portfolio)
         backtests: list[BacktestResult] = []
-        if selected:
-            per_pair_cash = combined_equity[-1] / len(selected)
-            for pair in selected:
+        if allocation.allocations:
+            for pair_allocation in allocation.allocations:
+                pair = pair_allocation.pair
                 pair_settings = BacktestSettings(
-                    initial_cash=per_pair_cash,
-                    leg_notional=min(config.backtest.leg_notional, per_pair_cash * 0.20),
+                    initial_cash=pair_allocation.capital,
+                    leg_notional=min(config.backtest.leg_notional, pair_allocation.leg_notional),
                     commission_per_share=config.backtest.commission_per_share,
                     half_spread_bps=config.backtest.half_spread_bps,
                     slippage_bps=config.backtest.slippage_bps,
                     borrow_rate_annual=config.backtest.borrow_rate_annual,
                     stop_z=config.backtest.stop_z,
+                    max_pair_drawdown=config.backtest.max_pair_drawdown,
+                    borrow_recall_z=config.backtest.borrow_recall_z,
                     rebalance_beta_drift=config.backtest.rebalance_beta_drift,
                     min_holding_events=config.backtest.min_holding_events,
+                    latency_events=config.backtest.latency_events,
+                    impact_bps_per_adv=config.backtest.impact_bps_per_adv,
+                    max_volume_participation=config.backtest.max_volume_participation,
                     periods_per_year=config.backtest.periods_per_year,
                 )
                 backtest = run_pair_backtest(test_data, pair, pair_settings)
@@ -79,6 +89,8 @@ def run_walk_forward(data: MarketData, config: WalkForwardConfig | None = None) 
             slice_equity = np.sum([bt.equity for bt in backtests], axis=0)
         else:
             slice_equity = np.full(test_data.n_events, combined_equity[-1], dtype=np.float64)
+
+        slice_equity = _apply_portfolio_drawdown_stop(slice_equity, config.portfolio_drawdown_stop)
 
         offset = combined_equity[-1] - slice_equity[0]
         adjusted = slice_equity + offset
@@ -91,6 +103,7 @@ def run_walk_forward(data: MarketData, config: WalkForwardConfig | None = None) 
                 test_stop=test_stop,
                 research=research,
                 selected_pairs=selected,
+                allocation=allocation,
                 backtests=tuple(backtests),
             )
         )
@@ -104,3 +117,16 @@ def run_walk_forward(data: MarketData, config: WalkForwardConfig | None = None) 
         periods_per_year=config.backtest.periods_per_year,
     )
     return WalkForwardResult(slices=tuple(slices), equity=equity, report=report)
+
+
+def _apply_portfolio_drawdown_stop(equity: np.ndarray, drawdown_stop: float) -> np.ndarray:
+    if equity.size == 0:
+        return equity
+    adjusted = equity.copy()
+    peak = float(adjusted[0])
+    for idx in range(adjusted.size):
+        peak = max(peak, float(adjusted[idx]))
+        if adjusted[idx] / max(peak, 1e-12) - 1.0 <= -drawdown_stop:
+            adjusted[idx:] = adjusted[idx]
+            break
+    return adjusted

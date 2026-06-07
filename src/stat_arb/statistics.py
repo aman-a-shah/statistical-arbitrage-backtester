@@ -21,6 +21,13 @@ class ADFResult:
     lag_count: int
 
 
+@dataclass(frozen=True)
+class JohansenResult:
+    eigenvalues: np.ndarray
+    trace_statistics: np.ndarray
+    rank: int
+
+
 def ols_hedge(y: np.ndarray, x: np.ndarray) -> OLSResult:
     y = np.asarray(y, dtype=np.float64)
     x = np.asarray(x, dtype=np.float64)
@@ -88,3 +95,37 @@ def bonferroni(pvalues: np.ndarray, alpha: float = 0.05) -> np.ndarray:
     if pvalues.size == 0:
         return np.zeros(0, dtype=bool)
     return pvalues <= alpha / pvalues.size
+
+
+def johansen_trace_test(values: np.ndarray, rank_threshold: float = 0.02) -> JohansenResult:
+    """Small dependency-free Johansen trace diagnostic for baskets.
+
+    This estimates canonical correlations between differenced series and lagged
+    levels after demeaning. It returns trace statistics and an approximate rank
+    based on eigenvalues above rank_threshold. For production-grade critical
+    values, compare these statistics with MacKinnon-Haug-Michelis tables or use
+    statsmodels when available.
+    """
+
+    matrix = np.asarray(values, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[1] < 2:
+        raise ValueError("values must have shape (n_observations, n_assets) with at least two assets")
+    if matrix.shape[0] < matrix.shape[1] * 10:
+        raise ValueError("not enough observations for Johansen diagnostic")
+    delta = np.diff(matrix, axis=0)
+    lagged = matrix[:-1]
+    delta = delta - np.mean(delta, axis=0)
+    lagged = lagged - np.mean(lagged, axis=0)
+    t = delta.shape[0]
+    s00 = delta.T @ delta / t
+    s11 = lagged.T @ lagged / t
+    s01 = delta.T @ lagged / t
+    s10 = s01.T
+    middle = np.linalg.pinv(s11) @ s10 @ np.linalg.pinv(s00) @ s01
+    eigenvalues = np.sort(np.real(np.linalg.eigvals(middle)))[::-1]
+    eigenvalues = np.clip(eigenvalues, 0.0, 0.999999)
+    trace_statistics = np.empty_like(eigenvalues)
+    for idx in range(eigenvalues.size):
+        trace_statistics[idx] = -t * np.sum(np.log(1.0 - eigenvalues[idx:]))
+    rank = int(np.sum(eigenvalues > rank_threshold))
+    return JohansenResult(eigenvalues=eigenvalues, trace_statistics=trace_statistics, rank=rank)

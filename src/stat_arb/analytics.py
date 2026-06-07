@@ -18,6 +18,9 @@ class PerformanceReport:
     win_rate: float
     average_trade_pnl: float
     turnover: float
+    value_at_risk_95: float
+    conditional_value_at_risk_95: float
+    tail_ratio: float
 
 
 def compute_performance(
@@ -48,6 +51,12 @@ def compute_performance(
     trades = int(pnls.size)
     win_rate = float(np.mean(pnls > 0)) if trades else 0.0
     average_trade_pnl = float(np.mean(pnls)) if trades else 0.0
+    var_95 = float(np.percentile(returns, 5)) if returns.size else 0.0
+    tail_losses = returns[returns <= var_95]
+    cvar_95 = float(np.mean(tail_losses)) if tail_losses.size else 0.0
+    upper_tail = abs(float(np.percentile(returns, 95))) if returns.size else 0.0
+    lower_tail = abs(float(np.percentile(returns, 5))) if returns.size else 0.0
+    tail_ratio = upper_tail / lower_tail if lower_tail > 0 else 0.0
     return PerformanceReport(
         total_return=total_return,
         annualized_return=annualized_return,
@@ -60,4 +69,7 @@ def compute_performance(
         win_rate=win_rate,
         average_trade_pnl=average_trade_pnl,
         turnover=float(turnover),
+        value_at_risk_95=var_95,
+        conditional_value_at_risk_95=cvar_95,
+        tail_ratio=tail_ratio,
     )

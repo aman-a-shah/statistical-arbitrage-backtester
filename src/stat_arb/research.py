@@ -6,6 +6,14 @@ from itertools import combinations
 import numpy as np
 
 from stat_arb.data import MarketData
+from stat_arb.diagnostics import (
+    ParameterUncertainty,
+    StabilityReport,
+    StructuralBreakReport,
+    ols_parameter_uncertainty,
+    rolling_stability,
+    structural_break_report,
+)
 from stat_arb.ou import OUParams, fit_ou_mle, optimize_thresholds
 from stat_arb.statistics import ADFResult, OLSResult, adf_test, benjamini_hochberg, bonferroni, ols_hedge
 
@@ -18,6 +26,8 @@ class ResearchConfig:
     max_half_life: float = 500.0
     correction: str = "bh"
     max_pairs: int | None = None
+    reject_regime_breaks: bool = False
+    max_theta_cv: float = 1.25
 
 
 @dataclass(frozen=True)
@@ -33,6 +43,11 @@ class PairModel:
     exit_z: float
     threshold_score: float
     accepted: bool
+    uncertainty: ParameterUncertainty | None = None
+    structural_break: StructuralBreakReport | None = None
+    stability: StabilityReport | None = None
+    sector_x: str = "UNKNOWN"
+    sector_y: str = "UNKNOWN"
 
     @property
     def name(self) -> str:
@@ -67,11 +82,20 @@ def discover_pairs(data: MarketData, config: ResearchConfig | None = None) -> Re
                 continue
             adf = adf_test(ols.residuals, max_lag=config.adf_lags)
             ou = fit_ou_mle(ols.residuals)
+            uncertainty = ols_parameter_uncertainty(y, x, ols.residuals, ou)
+            break_report = structural_break_report(ols.residuals, adf_lags=config.adf_lags, alpha=config.adf_alpha)
+            stability = rolling_stability(ols.residuals)
         except (ValueError, np.linalg.LinAlgError, FloatingPointError):
             continue
         if not np.isfinite(ou.half_life) or ou.half_life > config.max_half_life:
             continue
+        if config.reject_regime_breaks and break_report.regime_break:
+            continue
+        if stability.theta_cv > config.max_theta_cv:
+            continue
         entry_z, exit_z, score = optimize_thresholds(ou)
+        sector_x = data.sectors[x_idx] if data.sectors is not None else "UNKNOWN"
+        sector_y = data.sectors[y_idx] if data.sectors is not None else "UNKNOWN"
         candidates.append(
             PairModel(
                 x_symbol=data.symbols[x_idx],
@@ -85,6 +109,11 @@ def discover_pairs(data: MarketData, config: ResearchConfig | None = None) -> Re
                 exit_z=exit_z,
                 threshold_score=score,
                 accepted=False,
+                uncertainty=uncertainty,
+                structural_break=break_report,
+                stability=stability,
+                sector_x=sector_x,
+                sector_y=sector_y,
             )
         )
         pvalues.append(adf.pvalue)
@@ -118,6 +147,11 @@ def discover_pairs(data: MarketData, config: ResearchConfig | None = None) -> Re
             exit_z=candidate.exit_z,
             threshold_score=candidate.threshold_score,
             accepted=bool(accepted),
+            uncertainty=candidate.uncertainty,
+            structural_break=candidate.structural_break,
+            stability=candidate.stability,
+            sector_x=candidate.sector_x,
+            sector_y=candidate.sector_y,
         )
         all_pairs.append(updated)
         if accepted:
