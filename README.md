@@ -2,7 +2,7 @@
 
 A Python research and execution sandbox for intraday pairs trading. It implements:
 
-- Engle-Granger cointegration screening with a direct ADF implementation.
+- Engle-Granger cointegration screening with a direct ADF implementation, scored against MacKinnon Dickey-Fuller p-value surfaces (not the Student-t distribution).
 - Ornstein-Uhlenbeck parameter fitting from the spread's discrete AR(1) dynamics.
 - Multiple-testing controls with Bonferroni and Benjamini-Hochberg procedures.
 - Walk-forward train/test validation with no look-ahead normalization.
@@ -48,6 +48,29 @@ python3 -m pytest
 ```
 
 The implementation avoids pandas/statsmodels so it can run in lean environments while keeping the math explicit.
+
+## Showcase PDF
+
+`site/` renders an editorial, research-paper-style **PDF** that explains the platform end to end —
+the math (typeset with KaTeX), seven figures, and the full performance report. Every number and
+chart is generated from a real engine run, not mocked. The HTML/CSS/JS in `site/` is the rendering
+engine; headless Chrome prints it to PDF.
+
+Build the PDF (regenerates data, then renders `site/statistical-arbitrage.pdf`):
+
+```bash
+bash site/build_pdf.sh
+```
+
+Or iterate on the page in a browser:
+
+```bash
+PYTHONPATH=src python3 site/export_data.py   # writes site/data.json from a live run
+python3 -m http.server 8011 --directory site # then open http://localhost:8011
+```
+
+The charts are hand-rolled dependency-free SVG (`site/charts.js`); KaTeX and the web fonts load
+from a CDN. The reusable design spec for this look lives in `QUANT_SHOWCASE_STYLE.md`.
 
 ## Input Formats
 

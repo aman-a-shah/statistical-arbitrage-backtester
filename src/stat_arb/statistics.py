@@ -41,12 +41,43 @@ def ols_hedge(y: np.ndarray, x: np.ndarray) -> OLSResult:
     return OLSResult(float(alpha), float(beta), residuals, r_squared)
 
 
+# MacKinnon (1994, 2010) response-surface coefficients for the asymptotic
+# p-value of the Dickey-Fuller statistic in the constant-only ("c") case with
+# a single series (N=1). These reproduce statsmodels' `mackinnonp(stat, "c", 1)`
+# without pulling in the dependency. Under the unit-root null the DF statistic
+# does NOT follow Student-t, so a t-distribution p-value would badly overstate
+# significance (its 5% critical value is ~-1.65 versus the true ~-2.86).
+_MACKINNON_TAU_MAX_C = 2.74
+_MACKINNON_TAU_MIN_C = -18.83
+_MACKINNON_TAU_STAR_C = -1.61
+# Coefficients are ordered lowest-degree first for numpy polynomial evaluation.
+_MACKINNON_SMALL_P_C = (2.1659, 1.4412, 0.038269)
+_MACKINNON_LARGE_P_C = (1.7339, 0.93202, -0.12745, -0.010368)
+
+
+def mackinnon_pvalue(statistic: float) -> float:
+    """Asymptotic Dickey-Fuller p-value via the MacKinnon response surface.
+
+    Uses the constant-only regression coefficients (N=1). Statistics outside the
+    tabulated support clamp to the corresponding probability bound.
+    """
+
+    if statistic > _MACKINNON_TAU_MAX_C:
+        return 1.0
+    if statistic < _MACKINNON_TAU_MIN_C:
+        return 0.0
+    coefs = _MACKINNON_SMALL_P_C if statistic <= _MACKINNON_TAU_STAR_C else _MACKINNON_LARGE_P_C
+    fitted = float(np.polynomial.polynomial.polyval(statistic, coefs))
+    return float(stats.norm.cdf(fitted))
+
+
 def adf_test(series: np.ndarray, max_lag: int = 1) -> ADFResult:
     """Augmented Dickey-Fuller test using an explicit OLS regression.
 
-    The p-value uses the regression t distribution as a conservative screening
-    approximation. Production research can swap in MacKinnon response surfaces,
-    but this implementation keeps the dependency stack lean and auditable.
+    The regression includes a constant ("c" specification). The p-value is the
+    MacKinnon (1994, 2010) asymptotic response-surface approximation of the
+    Dickey-Fuller distribution -- the correct reference distribution under the
+    unit-root null -- computed without external econometrics dependencies.
     """
 
     values = np.asarray(series, dtype=np.float64)
@@ -72,7 +103,7 @@ def adf_test(series: np.ndarray, max_lag: int = 1) -> ADFResult:
     cov = sigma2 * np.linalg.pinv(design.T @ design)
     gamma_se = float(np.sqrt(max(cov[1, 1], 1e-18)))
     statistic = float(params[1] / gamma_se)
-    pvalue = float(stats.t.cdf(statistic, df=dof))
+    pvalue = mackinnon_pvalue(statistic)
     return ADFResult(statistic=statistic, pvalue=pvalue, lag_count=max_lag)
 
 

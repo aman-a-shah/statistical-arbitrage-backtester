@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en" class="no-js">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Statistical Arbitrage — A Walk-Forward Pairs-Trading Engine</title>
+  <meta name="description" content="A research-grade statistical arbitrage backtester: cointegration screening, Ornstein-Uhlenbeck spread modeling, MacKinnon-corrected stationarity testing, multiple-testing control, and a Numba event loop — every figure generated from a real run." />
+
+  <script>document.documentElement.classList.replace('no-js', 'js');</script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,300..700;1,8..60,400..600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
+
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="progress" aria-hidden="true"><span id="progress-bar"></span></div>
+
+  <header class="masthead" id="top">
+    <div class="wrap">
+      <p class="dateline"><span class="mono">Research note</span> · synthetic intraday universe · reproducible</p>
+      <h1>Statistical Arbitrage</h1>
+      <p class="lede">A walk-forward pairs-trading engine that discovers cointegrated relationships,
+        models their mean reversion, defends against data-snooping, and simulates execution down to
+        the bid&ndash;ask spread. Every figure on this page is rendered from a live run of the engine.</p>
+
+      <dl class="abstract-stats" aria-label="Headline results">
+        <div><dt>Out-of-sample Sharpe</dt><dd class="mono" data-stat="performance.sharpe" data-fmt="num2">—</dd></div>
+        <div><dt>Max drawdown</dt><dd class="mono" data-stat="performance.max_drawdown" data-fmt="pct2">—</dd></div>
+        <div><dt>Ticks / second</dt><dd class="mono" data-stat="benchmark.events_per_second" data-fmt="compact">—</dd></div>
+        <div><dt>Pairs tested → kept</dt><dd class="mono"><span data-stat="discovery.tested" data-fmt="int">—</span>&thinsp;→&thinsp;<span data-stat="discovery.bh.bh_count" data-fmt="int">—</span></dd></div>
+      </dl>
+
+      <figure class="hero-spark">
+        <div id="fig-hero" class="chart" data-chart="hero"></div>
+        <figcaption>Composite walk-forward equity curve, six out-of-sample windows stitched end to end.</figcaption>
+      </figure>
+
+      <nav class="toc" aria-label="Contents">
+        <a href="#discover"><span class="mono">01</span> Discovery</a>
+        <a href="#model"><span class="mono">02</span> Dynamics</a>
+        <a href="#guard"><span class="mono">03</span> False discovery</a>
+        <a href="#execute"><span class="mono">04</span> Execution</a>
+        <a href="#results"><span class="mono">05</span> Results</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+
+    <!-- Pipeline overview -->
+    <section class="prose pipeline-section" aria-label="Pipeline">
+      <p>The system is split deliberately into a <strong>research pipeline</strong> that only ever
+        sees the training window, and an <strong>execution sandbox</strong> that receives frozen
+        parameters and replays the future tick by tick. That separation is the central defense
+        against look-ahead bias — the failure mode that makes most backtests lie.</p>
+      <div class="pipeline" id="pipeline">
+        <div class="stage"><span class="mono num">01</span><span class="lbl">Cointegration screen</span><span class="sub">Engle–Granger · OLS hedge</span></div>
+        <div class="flow" aria-hidden="true">→</div>
+        <div class="stage"><span class="mono num">02</span><span class="lbl">OU spread model</span><span class="sub">AR(1) · half-life</span></div>
+        <div class="flow" aria-hidden="true">→</div>
+        <div class="stage"><span class="mono num">03</span><span class="lbl">Significance control</span><span class="sub">MacKinnon · BH / Bonferroni</span></div>
+        <div class="flow" aria-hidden="true">→</div>
+        <div class="stage accent-stage"><span class="mono num">04</span><span class="lbl">Event-driven execution</span><span class="sub">frictions · Numba loop</span></div>
+      </div>
+      <p class="frozen-note"><span class="mono">freeze →</span> parameters estimated in-sample are
+        locked before the out-of-sample window begins. The simulator never recomputes a mean or a
+        threshold from data it has not yet "lived through".</p>
+    </section>
+
+    <!-- 01 DISCOVERY -->
+    <section id="discover" class="prose">
+      <div class="section-head">
+        <span class="mono section-no">01</span>
+        <h2>Discovering pairs</h2>
+      </div>
+      <p>Two assets are <em>cointegrated</em> when neither price is stationary, yet some linear
+        combination of them is. We estimate that combination with an ordinary-least-squares hedge
+        regression of one leg on the other,</p>
+      <p class="equation">\[ Y_t = \beta X_t + \alpha + \varepsilon_t, \]</p>
+      <p>and treat the residual as the tradeable <strong>spread</strong>:</p>
+      <p class="equation">\[ \varepsilon_t \;=\; Y_t - \beta X_t - \alpha. \]</p>
+      <p>If \(\varepsilon_t\) is mean-reverting, deviations are temporary and exploitable. The hedge
+        ratio \(\beta\) sets how many units of \(X\) neutralise one unit of \(Y\). For the
+        representative pair below, OLS recovers
+        <span class="mono">β&nbsp;=&nbsp;<span data-stat="representative.ols.beta" data-fmt="num3">—</span></span>
+        with <span class="mono">R²&nbsp;=&nbsp;<span data-stat="representative.ols.r_squared" data-fmt="num3">—</span></span>.</p>
+
+      <figure>
+        <div id="fig-scatter" class="chart" data-chart="scatter"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;1</span> In-sample hedge regression for
+          <span class="mono" data-stat="representative.y_symbol">Y</span> on
+          <span class="mono" data-stat="representative.x_symbol">X</span>. The crimson line is the
+          fitted equilibrium \(\hat Y = \beta X + \alpha\); vertical scatter about it is the spread.</figcaption>
+      </figure>
+
+      <p>We do not hand-pick pairs. The screen regresses every combination in the universe, keeps
+        only those with a credible fit and a sane mean-reversion speed, then submits the residuals
+        to a stationarity test (§03). Of
+        <span class="mono" data-stat="discovery.tested" data-fmt="int">—</span> candidate pairs in
+        the first training window, a handful survive the pre-filters:</p>
+
+      <figure class="table-figure">
+        <div id="tbl-candidates" class="data-table" data-chart="candidates"></div>
+        <figcaption><span class="fignum">Tbl.&nbsp;1</span> Surviving candidates, ranked by ADF
+          p-value. <span class="swatch swatch-pair"></span> genuine cointegrated pair ·
+          <span class="swatch swatch-noise"></span> spurious / noise combination.
+          Half-life is in event-ticks.</figcaption>
+      </figure>
+    </section>
+
+    <!-- 02 DYNAMICS -->
+    <section id="model" class="prose">
+      <div class="section-head">
+        <span class="mono section-no">02</span>
+        <h2>Modeling the spread</h2>
+      </div>
+      <p>A stationary spread is modeled as an <strong>Ornstein–Uhlenbeck</strong> process — the
+        continuous-time description of a quantity pulled back toward a long-run mean:</p>
+      <p class="equation">\[ dX_t = \theta\,(\mu - X_t)\,dt + \sigma\,dW_t. \]</p>
+      <p>Here \(\theta\) is the speed of mean reversion, \(\mu\) the equilibrium level, and
+        \(\sigma\) the volatility of shocks. Rather than a black-box MLE, we fit the exact discrete
+        analogue — an AR(1) transition — and read the parameters off in closed form:</p>
+      <p class="equation">\[ X_{t+1} = \phi X_t + c + \eta_t, \qquad \theta = -\tfrac{1}{\Delta t}\ln\phi, \qquad \mu = \frac{c}{1-\phi}. \]</p>
+      <p>The single most useful number that falls out is the <strong>half-life</strong> of mean
+        reversion — the expected time to close half of a deviation — which sets the natural holding
+        period and screens out spreads that drift too slowly to trade:</p>
+      <p class="equation">\[ t_{1/2} = \frac{\ln 2}{\theta}. \]</p>
+      <p>For the representative pair that works out to
+        <span class="mono"><span data-stat="representative.ou.half_life" data-fmt="num1">—</span>&nbsp;ticks</span>
+        — a fast, tradeable spread.</p>
+
+      <div class="param-grid" aria-label="Fitted OU parameters">
+        <div><span class="pk">θ</span><span class="pv mono" data-stat="representative.ou.theta" data-fmt="num4">—</span><span class="pd">reversion speed</span></div>
+        <div><span class="pk">μ</span><span class="pv mono" data-stat="representative.ou.mu" data-fmt="num3">—</span><span class="pd">equilibrium</span></div>
+        <div><span class="pk">σ</span><span class="pv mono" data-stat="representative.ou.sigma" data-fmt="num3">—</span><span class="pd">shock vol</span></div>
+        <div><span class="pk">φ</span><span class="pv mono" data-stat="representative.ou.phi" data-fmt="num4">—</span><span class="pd">AR(1) coef</span></div>
+      </div>
+
+      <p>Trading thresholds are expressed in standard deviations of the equilibrium distribution,
+        \( z_t = (\varepsilon_t - \mu)\,/\,\sigma_{\mathrm{eq}} \) with
+        \( \sigma_{\mathrm{eq}} = \sigma/\sqrt{2\theta} \). Crucially, \(\mu\) and
+        \(\sigma_{\mathrm{eq}}\) are frozen from the training window — the z-score at time \(t\) is
+        never normalised with information from \(t\)'s own future. The engine enters when
+        \(|z|\) exceeds <span class="mono" data-stat="representative.thresholds.entry_z" data-fmt="num2">—</span>,
+        takes profit back inside <span class="mono" data-stat="representative.thresholds.exit_z" data-fmt="num2">—</span>,
+        and stops out at <span class="mono" data-stat="representative.thresholds.stop_z" data-fmt="num1">—</span>.</p>
+
+      <figure>
+        <div id="fig-zscore" class="chart" data-chart="zscore"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;2</span> The normalised spread (z-score) for the
+          representative pair. Shaded region is the in-sample training window; everything to its
+          right is out-of-sample. Dashed bands mark the entry, exit, and stop thresholds — all set
+          before the out-of-sample data was seen.</figcaption>
+      </figure>
+    </section>
+
+    <!-- 03 FALSE DISCOVERY -->
+    <section id="guard" class="prose">
+      <div class="section-head">
+        <span class="mono section-no">03</span>
+        <h2>Guarding against false discovery</h2>
+      </div>
+      <p>This is where most pairs-trading research quietly fails. Two distinct statistical traps
+        manufacture alpha that does not exist; the engine defends against both.</p>
+
+      <h3>The right reference distribution</h3>
+      <p>Stationarity is judged with an Augmented Dickey–Fuller regression on the spread,</p>
+      <p class="equation">\[ \Delta\varepsilon_t = \gamma\,\varepsilon_{t-1} + \textstyle\sum_i \delta_i\,\Delta\varepsilon_{t-i} + c + u_t, \]</p>
+      <p>testing \(\gamma = 0\) (a unit root) against \(\gamma < 0\) (mean reversion). The subtle
+        error — common even in published work — is to read the p-value off a Student-t table. Under
+        a unit root the statistic does <em>not</em> follow Student-t; it follows the non-standard
+        Dickey–Fuller distribution, whose 5% critical value with a constant is about
+        <span class="mono">&minus;2.86</span>, not <span class="mono">&minus;1.65</span>. Using
+        Student-t makes the test roughly ten times too eager to declare cointegration. We score the
+        statistic against the <strong>MacKinnon</strong> response surface instead.</p>
+
+      <figure>
+        <div id="fig-mackinnon" class="chart" data-chart="mackinnon"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;3</span> MacKinnon p-value as a function of the
+          ADF statistic. The 1% and 5% critical values are marked. The representative pair's
+          statistic sits far to the left
+          (<span class="mono" data-stat="mackinnon.pair_stat" data-fmt="num2">—</span>), giving
+          \(p \approx\) <span class="mono" data-stat="mackinnon.pair_p" data-fmt="sci">—</span> —
+          overwhelming evidence of mean reversion.</figcaption>
+      </figure>
+
+      <h3>The multiple-testing problem</h3>
+      <p>Search enough pairs and some will look significant by chance alone. Testing
+        <span class="mono" data-stat="discovery.tested" data-fmt="int">—</span> candidates at
+        \(\alpha = 0.05\) would admit several false positives. We control this with the
+        Benjamini–Hochberg false-discovery-rate procedure (keep \(p_{(k)} \le \frac{k}{m}\alpha\))
+        and offer the stricter Bonferroni bound \(\alpha/m\) as an alternative.</p>
+
+      <figure>
+        <div id="fig-bh" class="chart" data-chart="bh"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;4</span> Sorted candidate p-values against the
+          Benjamini–Hochberg and Bonferroni acceptance frontiers. Without correction,
+          <span class="mono" data-stat="discovery.bh.uncorrected_count" data-fmt="int">—</span>
+          pairs clear \(\alpha=0.05\); BH retains
+          <span class="mono" data-stat="discovery.bh.bh_count" data-fmt="int">—</span>. The gap is
+          the false positives the correction removes.</figcaption>
+      </figure>
+
+      <h3>Regime stability</h3>
+      <p>Cointegration that held in-sample can break under a regime shift. Each surviving pair
+        carries diagnostics — a Chow structural-break test, a CUSUM statistic, and rolling
+        parameter-stability checks — and the simulator liquidates gracefully if a spread blows past
+        its stop or a rolling ADF test starts failing. For the representative pair:</p>
+      <div class="param-grid diag-grid" aria-label="Stability diagnostics">
+        <div><span class="pk mono">θ&nbsp;CV</span><span class="pv mono" data-stat="representative.stability.theta_cv" data-fmt="num3">—</span><span class="pd">reversion-speed drift</span></div>
+        <div><span class="pk mono">CUSUM</span><span class="pv mono" data-stat="representative.structural_break.cusum_stat" data-fmt="num3">—</span><span class="pd">cumulative-sum stat</span></div>
+        <div><span class="pk mono">Chow F</span><span class="pv mono" data-stat="representative.structural_break.max_chow_f" data-fmt="num2">—</span><span class="pd">max break F</span></div>
+        <div><span class="pk mono">β&nbsp;s.e.</span><span class="pv mono" data-stat="representative.uncertainty.beta_se" data-fmt="sci">—</span><span class="pd">hedge-ratio uncertainty</span></div>
+      </div>
+    </section>
+
+    <!-- 04 EXECUTION -->
+    <section id="execute" class="prose">
+      <div class="section-head">
+        <span class="mono section-no">04</span>
+        <h2>Execution realism</h2>
+      </div>
+      <p>Phantom alpha dies on contact with real costs. The out-of-sample simulator is a
+        path-dependent event loop — compiled to machine code with Numba — that fills at the adverse
+        side of the quoted spread and charges every friction a real desk pays:</p>
+      <ul class="friction-list">
+        <li><span class="mono">bid/ask</span> fills cross the spread: buys at the ask, sells at the bid.</li>
+        <li><span class="mono">commission</span> per share, tiered like a real broker.</li>
+        <li><span class="mono">slippage</span> + <span class="mono">market impact</span> scaling with participation in volume.</li>
+        <li><span class="mono">borrow</span> fees accrued daily on the short leg.</li>
+        <li><span class="mono">latency</span>, stop-outs, borrow recalls, and drawdown liquidation.</li>
+      </ul>
+
+      <p>To see how much these matter, the same pair is run twice over the full out-of-sample
+        series — once with the full friction stack, once frictionless. Costs erode the gross result
+        to a fraction of the "phantom" curve:</p>
+
+      <figure>
+        <div id="fig-phantom" class="chart" data-chart="phantom"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;5</span> Frictionless vs. realistic out-of-sample
+          equity for the representative pair (normalised to 1.0 at entry). Realistic net return is
+          <span class="mono" data-stat="representative.oos.realistic_return" data-fmt="pct2">—</span>
+          against a frictionless
+          <span class="mono" data-stat="representative.oos.frictionless_return" data-fmt="pct2">—</span>
+          — the difference is alpha that never survives the trade.</figcaption>
+      </figure>
+
+      <div class="throughput">
+        <div class="big mono" data-stat="benchmark.events_per_second" data-fmt="compact">—</div>
+        <p>events per second through the compiled loop. A full
+          <span class="mono">10,000,000</span>-tick replay projects to
+          <span class="mono" data-stat="benchmark.projected_10m_seconds" data-fmt="num2">—</span>
+          seconds — comfortably inside the four-second target, leaving headroom for parameter
+          sweeps.</p>
+      </div>
+    </section>
+
+    <!-- 05 RESULTS -->
+    <section id="results" class="prose">
+      <div class="section-head">
+        <span class="mono section-no">05</span>
+        <h2>Walk-forward results</h2>
+      </div>
+      <p>Validation is fully out-of-sample. Parameters are fit on a rolling training window, frozen,
+        and tested on the subsequent window; the windows then step forward and the process repeats
+        over <span class="mono" data-stat="meta.slices" data-fmt="int">—</span> slices. The equity
+        curve below is the only one on this page that has never seen its own future.</p>
+
+      <figure>
+        <div id="fig-equity" class="chart" data-chart="equity"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;6</span> Composite out-of-sample equity (top) and
+          underwater drawdown (bottom). Vertical rules separate the six walk-forward windows.</figcaption>
+      </figure>
+
+      <figure class="table-figure">
+        <div id="tbl-slices" class="data-table" data-chart="slices"></div>
+        <figcaption><span class="fignum">Tbl.&nbsp;2</span> Per-window summary: pairs tested,
+          accepted after correction, and the names allocated capital that window.</figcaption>
+      </figure>
+
+      <p>Returns are deliberately modest in absolute terms — the strategy trades a clean synthetic
+        universe conservatively — so the honest read is risk-adjusted. The tail is what a risk
+        manager checks first:</p>
+
+      <figure>
+        <div id="fig-hist" class="chart" data-chart="hist"></div>
+        <figcaption><span class="fignum">Fig.&nbsp;7</span> Distribution of per-event returns. The
+          crimson markers are the 95% Value-at-Risk and the Conditional VaR (expected shortfall
+          beyond it).</figcaption>
+      </figure>
+
+      <figure class="table-figure">
+        <div id="tbl-metrics" class="data-table" data-chart="metrics"></div>
+        <figcaption><span class="fignum">Tbl.&nbsp;3</span> Full post-friction performance report.</figcaption>
+      </figure>
+    </section>
+
+    <section class="prose colophon">
+      <div class="section-head"><h2>Colophon</h2></div>
+      <p>Pure Python on NumPy with one Numba-compiled execution kernel — no pandas, no statsmodels
+        — so the mathematics stays explicit and auditable. The MacKinnon p-value, OU fit,
+        multiple-testing correction, and friction model are hand-implemented and unit-tested. Every
+        number here was produced by:</p>
+      <pre class="repro mono"><code>PYTHONPATH=src python3 site/export_data.py</code></pre>
+      <p class="fine">Synthetic universe ·
+        <span class="mono" data-stat="meta.events" data-fmt="int">—</span> events ·
+        <span class="mono" data-stat="meta.symbols" data-fmt="int">—</span> symbols
+        (<span class="mono" data-stat="meta.true_pairs" data-fmt="int">—</span> planted +
+        <span class="mono" data-stat="meta.noise_assets" data-fmt="int">—</span> noise) ·
+        deterministic for a fixed seed.</p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <span class="mono">stat-arb</span>
+      <a href="#top">back to top ↑</a>
+    </div>
+  </footer>
+
+  <script src="charts.js" defer></script>
+</body>
+</html>
