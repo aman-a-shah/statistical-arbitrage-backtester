@@ -8,3 +8,4 @@ benchmarks/
 dist/
 build/
 *.egg-info/
+QUANT_SHOWCASE_STYLE.md
