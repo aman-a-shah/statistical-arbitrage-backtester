@@ -1,8 +1,8 @@
 # Statistical Arbitrage Backtester
 
 A research-grade **statistical-arbitrage (pairs-trading) backtester** for intraday data — pure
-Python on NumPy with a single Numba-compiled execution kernel (no pandas, no statsmodels, so the
-math stays explicit and auditable).
+**Python** on **NumPy** with a single **Numba**-compiled execution kernel (no pandas, no statsmodels,
+so the math stays explicit and auditable).
 
 It discovers pairs of assets whose prices are individually non-stationary but whose linear
 combination (the *spread*) is mean-reverting, models that mean reversion with an Ornstein–Uhlenbeck
@@ -14,8 +14,36 @@ risk-adjusted performance over rolling walk-forward windows.
 > **look-ahead bias**, **phantom alpha** (ignoring trading costs), and **data-snooping** (testing
 > many pairs until one looks significant by chance).
 
-A full write-up lives in [`PROJECT_SUMMARY.md`](PROJECT_SUMMARY.md); the design spec for the
-showcase PDF is in [`QUANT_SHOWCASE_STYLE.md`](QUANT_SHOWCASE_STYLE.md).
+---
+
+## Showcase report
+
+A research-paper-style **PDF** — **[`site/statistical-arbitrage.pdf`](site/statistical-arbitrage.pdf)** —
+explains the platform end to end with typeset math (KaTeX), seven hand-rolled SVG figures, and the
+full performance report, rendered entirely from a **real engine run** (`site/export_data.py →
+data.json`) and printed with headless Chrome. The eight pages:
+
+| | |
+|:---:|:---:|
+| ![p1](docs/pages/page-1.png) | ![p2](docs/pages/page-2.png) |
+| ![p3](docs/pages/page-3.png) | ![p4](docs/pages/page-4.png) |
+| ![p5](docs/pages/page-5.png) | ![p6](docs/pages/page-6.png) |
+| ![p7](docs/pages/page-7.png) | ![p8](docs/pages/page-8.png) |
+
+Regenerate (re-runs the engine, then prints via headless Chrome):
+
+```bash
+bash site/build_pdf.sh
+```
+
+Or iterate on the page in a browser:
+
+```bash
+PYTHONPATH=src python3 site/export_data.py    # writes site/data.json from a live run
+python3 -m http.server 8011 --directory site  # then open http://localhost:8011
+```
+
+The reusable look is specified in [`QUANT_SHOWCASE_STYLE.md`](QUANT_SHOWCASE_STYLE.md).
 
 ---
 
@@ -55,19 +83,23 @@ test window is touched. The z-score at time *t* is therefore never normalized wi
 
 ## The mathematics & functionality
 
-**1. Cointegration & the hedge (Engle–Granger step 1).** OLS-regress one leg on the other to find
-the long-run equilibrium and define the tradeable spread:
+### 1. Cointegration & the hedge (Engle–Granger step 1)
 
-```
-Y_t = β·X_t + α + ε_t           ⇒        spread  ε_t = Y_t − β·X_t − α
-```
+OLS-regress one leg on the other to find the long-run equilibrium and define the tradeable spread:
 
-**2. Stationarity test — ADF scored against MacKinnon (step 2).** An Augmented Dickey–Fuller
-regression with a constant tests whether the spread mean-reverts:
+$$
+Y_t = \beta X_t + \alpha + \varepsilon_t \qquad\Longrightarrow\qquad
+\varepsilon_t = Y_t - \beta X_t - \alpha
+$$
 
-```
-Δε_t = γ·ε_{t-1} + Σ_i δ_i·Δε_{t-i} + c + u_t      (reject unit root when γ̂/se(γ̂) is very negative)
-```
+### 2. Stationarity test — ADF scored against MacKinnon (step 2)
+
+An Augmented Dickey–Fuller regression with a constant tests whether the spread mean-reverts (reject
+the unit root when $\hat\gamma/\operatorname{se}(\hat\gamma)$ is very negative):
+
+$$
+\Delta\varepsilon_t = \gamma\,\varepsilon_{t-1} + \sum_i \delta_i\,\Delta\varepsilon_{t-i} + c + u_t
+$$
 
 The p-value comes from the **MacKinnon (1994, 2010) Dickey–Fuller response surface**, *not* a
 Student-t distribution. Under the unit-root null the statistic follows the non-standard DF
@@ -75,109 +107,86 @@ distribution (5% critical value ≈ −2.86 with a constant, not ≈ −1.65); u
 test ~10× too eager to declare cointegration. The implementation reproduces the canonical critical
 values (p≈0.01 at −3.43, 0.05 at −2.86, 0.10 at −2.57).
 
-**3. Spread dynamics — Ornstein–Uhlenbeck.** Model the stationary spread as a mean-reverting SDE
-and fit it via the exact discrete AR(1) equivalent (closed-form, no MLE solver):
+### 3. Spread dynamics — Ornstein–Uhlenbeck
 
-```
-dX_t = θ·(μ − X_t)·dt + σ·dW_t
-θ = −ln(φ)/dt,   μ = c/(1−φ),   σ_eq = σ/√(2θ),   half-life  t½ = ln(2)/θ
-```
+Model the stationary spread as a mean-reverting SDE and fit it via the exact discrete AR(1)
+equivalent (closed-form, no MLE solver):
+
+$$
+dX_t = \theta(\mu - X_t)\,dt + \sigma\,dW_t, \qquad
+\theta = -\frac{\ln\phi}{\Delta t}, \quad \mu = \frac{c}{1-\phi}, \quad
+\sigma_{\text{eq}} = \frac{\sigma}{\sqrt{2\theta}}, \quad t_{1/2} = \frac{\ln 2}{\theta}
+$$
 
 θ is the reversion speed; the **half-life** sets the natural holding period and screens out spreads
 that drift too slowly.
 
-**4. Trading signal & cost-aware thresholds.** Deviation is normalized by the frozen equilibrium
-distribution, `z_t = (ε_t − μ)/σ_eq`. Enter when |z| ≥ entry, take profit when |z| ≤ exit, stop out
-at the stop level. Thresholds are chosen analytically by maximizing an OU profit-rate proxy
-`(entry − exit − cost) / expected_hold` rather than guessing ±2σ.
+### 4. Trading signal & cost-aware thresholds
 
-**5. Anti data-snooping — multiple-testing correction.** Across N tested pairs, gate acceptance with
-**Benjamini–Hochberg** (FDR, default: keep `p_(k) ≤ (k/N)·α`) or the stricter **Bonferroni**
-(`p ≤ α/N`). In the demo this prunes 66 tested pairs → 6 uncorrected → **4** under BH (exactly the
-4 genuinely planted pairs).
+Deviation is normalized by the frozen equilibrium distribution, $z_t = (\varepsilon_t - \mu)/\sigma_{\text{eq}}$.
+Enter when |z| ≥ entry, take profit when |z| ≤ exit, stop out at the stop level. Thresholds are
+chosen analytically by maximizing an OU profit-rate proxy `(entry − exit − cost) / expected_hold`
+rather than guessing ±2σ.
 
-**6. Robustness diagnostics (per pair).** A Chow structural-break test, a CUSUM statistic, rolling
-ADF over sub-windows, rolling OU-parameter stability (CV of θ and β), and OLS parameter-uncertainty
-standard errors — so each accepted pair carries evidence of *why* it was selected and whether it is
-likely to survive a regime shift.
+### 5. Anti data-snooping — multiple-testing correction
 
-**7. Multi-asset baskets — Johansen.** A dependency-free Johansen trace diagnostic generalizes the
-two-asset case to ≥3-asset baskets (eigenvalues, trace statistics, approximate cointegration rank).
+Across N tested pairs, gate acceptance with **Benjamini–Hochberg** (FDR, default: keep
+$p_{(k)} \le (k/N)\,\alpha$) or the stricter **Bonferroni** ($p \le \alpha/N$). In the demo this
+prunes 66 tested pairs → 6 uncorrected → **4** under BH (exactly the 4 genuinely planted pairs).
 
-**8. Execution realism.** The Numba event loop fills at the **adverse side of the bid/ask**, and
-charges commission (per share), slippage, volume-based market impact, daily borrow fees on the short
-leg, and latency; it enforces stop-outs, borrow recalls, a minimum holding time, and per-pair
-drawdown liquidation.
+### 6. Robustness diagnostics (per pair)
 
-**9. Portfolio construction.** Pairs are scored on
-`threshold_score · (−log₁₀ p_ADF) · 1/half-life · stability · 1/uncertainty`, correlation-pruned to
-avoid duplicate bets, weighted with per-pair / per-sector caps and a gross-leverage limit, and
-reported with a net-beta-neutrality proxy.
+A Chow structural-break test, a CUSUM statistic, rolling ADF over sub-windows, rolling OU-parameter
+stability (CV of θ and β), and OLS parameter-uncertainty standard errors — so each accepted pair
+carries evidence of *why* it was selected and whether it is likely to survive a regime shift.
 
-**10. Walk-forward validation & analytics.** Train → freeze → test → step forward, repeated over
-rolling slices; equity is stitched across slices with a portfolio-level drawdown stop. Performance is
-reported **post-friction**: total/annualized return, Sharpe, Sortino, max drawdown, Calmar,
-annualized volatility, VaR₉₅, CVaR₉₅, turnover, win rate, and trade-level P&L.
+### 7. Multi-asset baskets — Johansen
+
+A dependency-free Johansen trace diagnostic generalizes the two-asset case to ≥3-asset baskets
+(eigenvalues, trace statistics, approximate cointegration rank).
+
+### 8. Execution realism
+
+The Numba event loop fills at the **adverse side of the bid/ask**, and charges commission (per
+share), slippage, volume-based market impact, daily borrow fees on the short leg, and latency; it
+enforces stop-outs, borrow recalls, a minimum holding time, and per-pair drawdown liquidation.
+
+### 9. Portfolio construction
+
+Pairs are scored on `threshold_score · (−log₁₀ p_ADF) · 1/half-life · stability · 1/uncertainty`,
+correlation-pruned to avoid duplicate bets, weighted with per-pair / per-sector caps and a
+gross-leverage limit, and reported with a net-beta-neutrality proxy.
+
+### 10. Walk-forward validation & analytics
+
+Train → freeze → test → step forward, repeated over rolling slices; equity is stitched across slices
+with a portfolio-level drawdown stop. Performance is reported **post-friction**: total/annualized
+return, Sharpe, Sortino, max drawdown, Calmar, annualized volatility, VaR₉₅, CVaR₉₅, turnover, win
+rate, and trade-level P&L.
 
 ---
 
-## Results (default synthetic demo — `--demo`, 20,000 events, 12 symbols)
+## Results
 
-| Metric | Value | | Metric | Value |
-|---|---|---|---|---|
-| Out-of-sample Sharpe | **12.16** | | Annualized return | 10.93% |
-| Sortino | 2.11 | | Max drawdown | −0.046% |
-| Calmar | 235 | | Annualized volatility | 0.85% |
-| Trades | 8 | | Win rate | 87.5% |
-| Pairs tested → kept (BH) | **66 → 4** | | Event-loop throughput | **~13M events/s** |
+Default synthetic demo — `--demo`, 20,000 events, 12 symbols:
+
+| | |
+|---|---|
+| **Out-of-sample Sharpe** | **12.16** |
+| **Annualized return** | 10.93% |
+| **Sortino** | 2.11 |
+| **Max drawdown** | −0.046% |
+| **Calmar** | 235 |
+| **Annualized volatility** | 0.85% |
+| **Trades** | 8 |
+| **Win rate** | 87.5% |
+| **Pairs tested → kept (BH)** | **66 → 4** |
+| **Event-loop throughput** | **~13M events/s** |
 
 A full 10,000,000-tick replay projects to **~0.75 s** (the original target was < 4 s). Absolute
 returns are deliberately small — the strategy trades a clean synthetic universe conservatively — so
 the meaningful read is risk-adjusted; on a single pair, realistic net return is roughly **¼** of the
 frictionless "phantom" return once costs are applied.
-
----
-
-## Showcase PDF
-
-`site/` renders an editorial, research-paper-style **PDF**
-([`site/statistical-arbitrage.pdf`](site/statistical-arbitrage.pdf)) that explains the platform end
-to end — typeset math (KaTeX), seven hand-rolled SVG figures, and the full performance report. Every
-number and chart is generated from a **real engine run** via `site/export_data.py → data.json`, then
-printed with headless Chrome. The reusable look is specified in
-[`QUANT_SHOWCASE_STYLE.md`](QUANT_SHOWCASE_STYLE.md).
-
-<table>
-  <tr>
-    <td width="50%"><a href="docs/pages/page-1.png"><img src="docs/pages/page-1.png" width="100%" alt="Masthead, headline metrics, equity curve, pipeline"></a></td>
-    <td width="50%"><a href="docs/pages/page-2.png"><img src="docs/pages/page-2.png" width="100%" alt="Discovering pairs — hedge regression, candidate table"></a></td>
-  </tr>
-  <tr>
-    <td width="50%"><a href="docs/pages/page-3.png"><img src="docs/pages/page-3.png" width="100%" alt="Modeling the spread — Ornstein–Uhlenbeck"></a></td>
-    <td width="50%"><a href="docs/pages/page-4.png"><img src="docs/pages/page-4.png" width="100%" alt="z-score signal and guarding against false discovery"></a></td>
-  </tr>
-  <tr>
-    <td width="50%"><a href="docs/pages/page-5.png"><img src="docs/pages/page-5.png" width="100%" alt="MacKinnon curve, BH vs Bonferroni, diagnostics"></a></td>
-    <td width="50%"><a href="docs/pages/page-6.png"><img src="docs/pages/page-6.png" width="100%" alt="Execution realism — frictions and phantom-alpha"></a></td>
-  </tr>
-  <tr>
-    <td width="50%"><a href="docs/pages/page-7.png"><img src="docs/pages/page-7.png" width="100%" alt="Walk-forward results — equity, drawdown, per-window table"></a></td>
-    <td width="50%"><a href="docs/pages/page-8.png"><img src="docs/pages/page-8.png" width="100%" alt="Return distribution, performance report, colophon"></a></td>
-  </tr>
-</table>
-
-Build the PDF (regenerates data, then renders `site/statistical-arbitrage.pdf`):
-
-```bash
-bash site/build_pdf.sh
-```
-
-Or iterate on the page in a browser:
-
-```bash
-PYTHONPATH=src python3 site/export_data.py    # writes site/data.json from a live run
-python3 -m http.server 8011 --directory site  # then open http://localhost:8011
-```
 
 ---
 
@@ -204,8 +213,6 @@ PYTHONPATH=src python3 -m stat_arb.cli --polygon-csv polygon_aggregates.csv
 Additional flags: `--events --train-events --test-events --step-events --max-pairs
 --strict-diagnostics`.
 
----
-
 ## Input formats
 
 ```text
@@ -226,8 +233,6 @@ All inputs are aligned into an `(n_events × n_symbols)` matrix with forward-fil
 The `--demo` universe is generated with **known** cointegrated pairs (4 planted pairs + 4 noise
 assets) so the discovery pipeline can be verified against ground truth.
 
----
-
 ## Module map (`src/stat_arb/`)
 
 | Module | Responsibility |
@@ -246,8 +251,6 @@ assets) so the discovery pipeline can be verified against ground truth.
 | `benchmark.py` | JIT-warmed event-loop throughput measurement |
 | `cli.py` | argparse entry point |
 
----
-
 ## Design notes & limitations
 
 - Dependency-light by design (NumPy + SciPy + Numba only); the mathematics is explicit and unit-tested.
@@ -257,3 +260,8 @@ assets) so the discovery pipeline can be verified against ground truth.
 - The annualization constant treats one event ≈ one second of a 6.5-hour trading day
   (`periods_per_year = 252·6.5·3600`); adjust it for other event cadences.
 - File adapters only (no live feeds), so research runs stay reproducible.
+
+---
+
+For a deeper dive see [`PROJECT_SUMMARY.md`](PROJECT_SUMMARY.md) (full write-up) and
+[`QUANT_SHOWCASE_STYLE.md`](QUANT_SHOWCASE_STYLE.md) (showcase design spec).
